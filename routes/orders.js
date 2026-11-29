@@ -30,6 +30,8 @@ router.post('/orders', function (req, res) {
   var db = store.read();
   var body = req.body || {};
   var items = [];
+  var itemsById = new Map();
+  var stockAdjustments = [];
 
   if (!body.items || !body.items.length) {
     return res.status(400).json({ error: 'Pick at least one item to place an order' });
@@ -43,16 +45,32 @@ router.post('/orders', function (req, res) {
     var q = parseInt(body.items[i].qty, 10);
     if (!q || q < 1) q = 1;
 
+    var existing = itemsById.get(p.id);
+    if (existing) {
+      existing.qty += q;
+      continue;
+    }
+
     // Note: hsn is stored on line items; tax slab is resolved via lib/tax.js
-    items.push({
+    var item = {
       id: p.id,
       sku: p.sku,
       name: p.name,
       hsn: p.hsn,
       price: p.price,
       qty: q
-    });
+    };
+    itemsById.set(p.id, item);
+    items.push(item);
   }
+
+  items.forEach(function (item) {
+    var product = inventory.find(db.products, item.id);
+    if (item.qty > 1 && inventory.getSellableStock(product) === 1) {
+      stockAdjustments.push({ id: item.id, name: item.name, available: 1 });
+      item.qty = 1;
+    }
+  });
 
   var stock = inventory.check(db.products, items);
   if (!stock.ok) {
@@ -108,7 +126,9 @@ router.post('/orders', function (req, res) {
   store.appendAudit(db, 'ORDER_CREATED', 'Order #' + order.id + ' (' + customerName + ') ₹' + order.total.toFixed(2));
   store.write(db);
 
-  res.status(201).json(order);
+  res.status(201).json(stockAdjustments.length
+    ? Object.assign({}, order, { stockAdjustments: stockAdjustments })
+    : order);
 });
 
 router.post('/orders/:id/cancel', function (req, res) {
