@@ -1,17 +1,26 @@
 var allProducts = [];
 var cartQuantities = {}; // productId -> qty
+var cartStockNotices = new Map();
 var activeCategory = 'all';
 var customersList = [];
 
 function get(url, cb) {
+  if (window.location.protocol === 'file:') {
+    cb(null, 0);
+    return;
+  }
   var x = new XMLHttpRequest();
   x.open('GET', url);
+  x.timeout = 10000;
+  x.onerror = x.ontimeout = function () { cb(null, 0); };
   x.onload = function () {
+    var data = null;
     try {
-      cb(JSON.parse(x.responseText), x.status);
+      data = JSON.parse(x.responseText);
     } catch (e) {
-      cb(null, x.status);
+      // Leave data empty when the response is not JSON.
     }
+    cb(data, x.status);
   };
   x.send();
 }
@@ -38,6 +47,7 @@ function fmtMoney(n) {
 }
 
 function loadDashboardSummary() {
+  loadGstReconciliation();
   get('/api/reports/dashboard', function (data) {
     if (!data || !data.summary) return;
     var s = data.summary;
@@ -58,22 +68,6 @@ function loadDashboardSummary() {
       (inv.outOfStockCount || 0) + ' out of stock · ' + (inv.lowStockCount || 0) + ' low stock';
 
     document.getElementById('badge-orders').textContent = s.totalOrders;
-
-    var alertBtn = document.getElementById('recon-alert-btn');
-    var alertText = document.getElementById('recon-alert-text');
-    var badgeAudit = document.getElementById('badge-audit');
-
-    if (s.reconciliationMismatchCount > 0) {
-      alertBtn.className = 'alert-chip';
-      alertText.textContent = s.reconciliationMismatchCount + ' Invoice GST Mismatches (Δ ' + fmtMoney(s.reconciliationTotalDelta) + ')';
-      badgeAudit.className = 'tab-badge warn';
-      badgeAudit.textContent = s.reconciliationMismatchCount;
-    } else {
-      alertBtn.className = 'alert-chip ok';
-      alertText.textContent = 'Invoices & Ledger Balanced';
-      badgeAudit.className = 'tab-badge ok';
-      badgeAudit.textContent = 'OK';
-    }
   });
 }
 
@@ -129,19 +123,28 @@ function renderCatalogTable() {
 
 window.stepQty = function (productId, delta) {
   var current = parseInt(cartQuantities[productId] || 0, 10);
-  var next = Math.max(0, current + delta);
-  cartQuantities[productId] = next;
-  var input = document.getElementById('qty-' + productId);
-  if (input) input.value = next;
-  updateCartPreview();
+  window.onQtyInput(productId, Math.max(0, current + delta));
 };
 
 window.onQtyInput = function (productId, rawVal) {
   var val = parseInt(rawVal, 10);
   if (isNaN(val) || val < 0) val = 0;
+  var product = allProducts.find(function (p) { return p.id === productId; });
+  if (val > 1 && product && product.sellable === 1) {
+    val = 1;
+    cartStockNotices.set(productId, product.name);
+  } else if (val === 0) {
+    cartStockNotices.delete(productId);
+  }
   cartQuantities[productId] = val;
+  var input = document.getElementById('qty-' + productId);
+  if (input) input.value = val;
   updateCartPreview();
 };
+
+function stockNotice(name) {
+  return 'Only one ' + name + ' was available.';
+}
 
 function getSelectedCartItems() {
   var items = [];
@@ -166,6 +169,8 @@ function updateCartPreview() {
   var listEl = document.getElementById('cart-items-list');
   var feedbackEl = document.getElementById('coupon-feedback');
   var couponCode = document.getElementById('coupon').value;
+  document.getElementById('cart-stock-notice').textContent =
+    Array.from(cartStockNotices.values(), stockNotice).join(' ');
 
   var totalUnits = 0;
   for (var i = 0; i < items.length; i++) {
@@ -385,16 +390,39 @@ function renderInventoryAuditTable() {
 }
 
 function loadGstReconciliation() {
-  get('/api/reports/gst-reconciliation', function (data) {
-    if (!data || !data.rows) return;
+  get('/api/reports/gst-reconciliation', function (data, status) {
+    var alertBtn = document.getElementById('recon-alert-btn');
+    var alertText = document.getElementById('recon-alert-text');
+    var badgeAudit = document.getElementById('badge-audit');
     var pill = document.getElementById('recon-summary-pill');
-    if (data.mismatchCount > 0) {
+    var tableBody = document.querySelector('#recon-table tbody');
+    if (status !== 200 || !data || !Array.isArray(data.rows) ||
+        !Number.isInteger(data.totalChecked) || !Number.isInteger(data.mismatchCount) ||
+        data.mismatchCount < 0 || data.totalChecked < data.mismatchCount) {
+      alertBtn.className = 'alert-chip';
+      alertText.textContent = 'GST Reconciliation Unavailable';
+      badgeAudit.className = 'tab-badge warn';
+      badgeAudit.textContent = '!';
       pill.className = 'status-pill cancelled';
-      pill.textContent = data.mismatchCount + ' of ' + data.totalChecked + ' Orders Mismatched (Δ ' + fmtMoney(data.totalDelta) + ')';
-    } else {
-      pill.className = 'status-pill completed';
-      pill.textContent = 'All ' + data.totalChecked + ' Active Invoices Balanced';
+      pill.textContent = 'Unavailable';
+      tableBody.innerHTML = window.location.protocol === 'file:'
+        ? '<tr><td colspan="13">Open <a href="http://localhost:3000/">ShopLedger on the local server</a> to check invoices.</td></tr>'
+        : '<tr><td colspan="13">Could not load the report. Select Inventory &amp; GST Audit to retry.</td></tr>';
+      return;
     }
+
+    var matched = data.totalChecked - data.mismatchCount;
+    var score = data.totalChecked
+      ? matched + ' of ' + data.totalChecked + ' invoices matched (' +
+        (100 * matched / data.totalChecked).toFixed(1).replace(/\.0$/, '') + '%)'
+      : 'No invoices to check';
+    var balanced = data.totalChecked > 0 && data.mismatchCount === 0;
+    alertBtn.className = balanced ? 'alert-chip ok' : 'alert-chip';
+    alertText.textContent = score;
+    badgeAudit.className = balanced ? 'tab-badge ok' : 'tab-badge warn';
+    badgeAudit.textContent = balanced ? 'OK' : data.mismatchCount || '–';
+    pill.className = 'status-pill ' + (balanced ? 'completed' : 'cancelled');
+    pill.textContent = data.mismatchCount ? score + ' · Δ ' + fmtMoney(data.totalDelta) : score;
 
     var html = '';
     for (var i = 0; i < data.rows.length; i++) {
@@ -422,7 +450,7 @@ function loadGstReconciliation() {
         '<td>' + badge + '</td>' +
         '</tr>';
     }
-    document.querySelector('#recon-table tbody').innerHTML = html;
+    tableBody.innerHTML = html;
   });
 }
 
@@ -488,6 +516,7 @@ document.getElementById('customer-select').onchange = function () {
 
 document.getElementById('clear-cart').onclick = function () {
   cartQuantities = {};
+  cartStockNotices.clear();
   document.getElementById('coupon').value = '';
   document.getElementById('customer').value = '';
   document.getElementById('customer-select').value = '';
@@ -508,6 +537,7 @@ document.getElementById('place').onclick = function () {
   }
 
   var selectedCustId = document.getElementById('customer-select').value;
+  var stockNotices = new Map(cartStockNotices);
   var payload = {
     items: items,
     customerId: selectedCustId ? Number(selectedCustId) : null,
@@ -520,9 +550,17 @@ document.getElementById('place').onclick = function () {
   post('/api/orders', payload, function (status, res) {
     if (status === 201) {
       cartQuantities = {};
+      cartStockNotices.clear();
       msg.className = 'ok';
       msg.innerHTML = '<strong>Order #' + res.id + ' placed!</strong> Ledger Total: ' + fmtMoney(res.total) +
         ' &middot; <a href="/orders/' + res.id + '/invoice" target="_blank">Open GST Invoice &nearr;</a>';
+      (res.stockAdjustments || []).forEach(function (adjustment) {
+        stockNotices.set(adjustment.id, adjustment.name);
+      });
+      if (stockNotices.size) {
+        msg.appendChild(document.createElement('br'));
+        msg.appendChild(document.createTextNode(Array.from(stockNotices.values(), stockNotice).join(' ')));
+      }
       loadProducts();
       updateCartPreview();
       loadDashboardSummary();
@@ -576,4 +614,3 @@ document.getElementById('btn-record-settlement').onclick = function () {
 loadProducts();
 loadCustomersDropdown();
 loadDashboardSummary();
-loadGstReconciliation();
